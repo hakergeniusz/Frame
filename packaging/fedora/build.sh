@@ -5,7 +5,7 @@
 set -euxo pipefail
 
 SRC=${SRC:-/src}
-VERSION=1.0.0
+VERSION=1.1.0
 
 dnf install -y -q gcc rust cargo pkgconf-pkg-config \
     gtk4-devel libadwaita-devel mpv-devel rpm-build >/dev/null

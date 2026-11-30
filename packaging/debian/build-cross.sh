@@ -10,7 +10,7 @@
 set -euxo pipefail
 
 SRC=${SRC:-/src}
-STAGE=/build/frame-1.0.0
+STAGE=/build/frame-1.1.0
 HOST_ARCH=amd64
 TGT_ARCH=arm64
 TGT_TRIPLET=aarch64-linux-gnu

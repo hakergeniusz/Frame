@@ -23,6 +23,22 @@
   <update_contact>hakergeniusz@users.noreply.github.com</update_contact>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.0" date="2026-11-30">
+      <description>
+        <p>Performance release: eliminates seek-bar scroll lag on high-frame-rate files.</p>
+        <ul>
+          <li>Keyframe seeks during drag (matching mpv's own OSC) — no more ~500 ms stall per step on heavy files.</li>
+          <li>Scrub playback paused for the session to prevent the decode flood from contesting seeks.</li>
+          <li>Bounded render window so paused seek frames actually appear on screen.</li>
+          <li>Seek bar never snaps back — the pointer position is truth while dragging.</li>
+          <li>Settle timer rebuilt once per session (moving deadline) instead of per pointer event (~1000 Hz).</li>
+          <li>Hover motion and time updates coalesced to one-shot frame-clock ticks (at most once per display frame).</li>
+          <li>Video frame published directly from the GL texture — no CPU readback or row-flip.</li>
+          <li>All seek commands use mpv_command_async; the UI thread no longer blocks on the core lock.</li>
+          <li>paused/seeking flags mirrored as atomics from mpv property events — no synchronous property reads per render pass.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-11-03">
       <description>
         <p>Initial release.</p>

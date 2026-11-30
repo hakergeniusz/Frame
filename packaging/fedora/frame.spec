@@ -1,6 +1,6 @@
 # Spec file for Frame — verified targets: x86_64, aarch64
 Name:           frame
-Version:        1.0.0
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        Independent keyboard-driven media player
 
@@ -74,5 +74,8 @@ install -Dpm 0644 assets/icons/scalable/actions/frame-chapters-symbolic.svg \
 %{_datadir}/icons/hicolor/scalable/actions/frame-chapters-symbolic.svg
 
 %changelog
+* Mon Nov 30 2026 hakergeniusz <hakergeniusz@users.noreply.github.com> - 1.1.0-1
+- Performance release: eliminate seek-bar scroll lag on high-frame-rate files.
+
 * Tue Nov 03 2026 hakergeniusz <hakergeniusz@users.noreply.github.com> - 1.0.0-1
 - Initial release of Frame, an independent keyboard-driven media player.

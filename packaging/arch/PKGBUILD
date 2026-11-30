@@ -2,7 +2,7 @@
 # Verified arches: x86_64 and aarch64, both built natively (CI builds
 # aarch64 in an Arch Linux ARM chroot on an arm runner)
 pkgname=frame
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Independent keyboard-driven media player"
 arch=(x86_64 aarch64)

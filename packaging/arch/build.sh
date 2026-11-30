@@ -6,7 +6,7 @@
 set -euxo pipefail
 
 SRC=${SRC:-/src}
-VERSION=1.0.0
+VERSION=1.1.0
 
 if [ "$(id -u)" = 0 ]; then
     # ALARM chroots ship without a populated pacman keyring; the official

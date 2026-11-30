@@ -11,7 +11,7 @@
 set -euxo pipefail
 
 SRC=${SRC:-/src}
-STAGE=/build/frame-1.0.0
+STAGE=/build/frame-1.1.0
 
 apt-get update -qq
 apt-get install -y -qq \

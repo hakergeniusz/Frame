@@ -1,3 +1,14 @@
+frame (1.1.0) unstable; urgency=medium
+
+  * Performance release: eliminate seek-bar scroll lag on high-frame-rate
+    files (closes gh#1). Keyframe seeks during drag matching mpv's own OSC,
+    scrub playback pause, bounded render window for paused seeks, bar never
+    snaps back, settle timer rebuilt once per session, hover motion and time
+    updates coalesced to frame-clock ticks, GL texture publish (no CPU
+    readback), async seek commands, paused/seeking as atomics.
+
+ -- hakergeniusz <hakergeniusz@users.noreply.github.com>  Mon, 30 Nov 2026 16:00:00 +0000
+
 frame (1.0.0) unstable; urgency=medium
 
   * Initial release of Frame, an independent keyboard-driven media player
