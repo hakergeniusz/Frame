@@ -98,8 +98,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Both legs pinned to the same LTS image: the x86_64 leg used to
+        # ride ubuntu-latest (26.04), so the two architectures built with
+        # different flatpak/flatpak-builder versions.
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             arch: x86_64
           - os: ubuntu-24.04-arm
             arch: aarch64
@@ -107,8 +110,34 @@ jobs:
     name: flatpak (${{ matrix.arch }})
     steps:
       - uses: actions/checkout@v4
+      # Runner images ship pre-baked apt lists. When a mirror rotates a
+      # point release those lists 404 (2026-11-30: libspa-0.2-modules and
+      # libpipewire-0.3-* amd64v3) and the job dies before flatpak is even
+      # installed. Refresh the lists first, retry the install, and only
+      # fall back to --fix-missing as a last resort.
       - name: Install flatpak
-        run: sudo apt-get install -y flatpak flatpak-builder
+        run: |
+          set -euo pipefail
+          APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
+          sudo apt-get update "${APT_OPTS[@]}" \
+            || echo "::warning::initial apt update failed; will retry below"
+          installed=0
+          for attempt in 1 2 3; do
+            if sudo apt-get install -y --no-install-recommends "${APT_OPTS[@]}" \
+                 flatpak flatpak-builder; then
+              installed=1
+              break
+            fi
+            echo "::warning::flatpak install failed on attempt ${attempt}; refreshing lists"
+            sudo apt-get update "${APT_OPTS[@]}" || true
+            sleep $((attempt * 10))
+          done
+          if [ "$installed" -ne 1 ]; then
+            sudo apt-get install -y --fix-missing --no-install-recommends \
+              flatpak flatpak-builder
+          fi
+          flatpak --version
+          flatpak-builder --version
       - name: Set up Flathub
         run: |
           flatpak remote-add --user --if-not-exists flathub \
@@ -120,11 +149,26 @@ jobs:
             org.freedesktop.Sdk.Extension.rust-stable//25.08
       - name: Build bundle
         run: |
+          set -euo pipefail
+          # Never hardcode the version again: use the pushed tag, otherwise
+          # the Cargo version.
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          echo "Building Frame $version for ${{ matrix.arch }}"
           flatpak-builder --user --install-deps-from=flathub --force-clean \
             --repo=repo --arch=${{ matrix.arch }} dist \
             packaging/flatpak/io.github.hakergeniusz.Frame.yml
           flatpak build-bundle repo \
-            frame-1.0.0-${{ matrix.arch }}.flatpak io.github.hakergeniusz.Frame
+            "frame-${version}-${{ matrix.arch }}.flatpak" \
+            io.github.hakergeniusz.Frame
+          ls -lh frame-*.flatpak
+      - name: Verify the bundle installs
+        run: |
+          set -euo pipefail
+          flatpak install --user --noninteractive --bundle frame-*.flatpak
+          flatpak info io.github.hakergeniusz.Frame
       - uses: actions/upload-artifact@v4
         with:
           name: flatpak-${{ matrix.arch }}
