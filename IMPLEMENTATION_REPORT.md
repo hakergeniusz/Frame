@@ -583,6 +583,46 @@ The whole app is **never** described as MIT; `LICENSE` and
     environmental, matching the item #26 llvmpipe precedent. `cargo test`
     27/27.
 
+28. **Bottom-bar lag, round 3** (owner: "when using this slide bar there is
+    immense lag in the player"). No scrub semantics changed; three
+    remaining per-event costs around the seek bar did. (a) The 250 ms settle
+    was implemented by removing and re-creating a GLib timeout on *every*
+    `change_value` (mouse polling rate, up to ~1000 Hz), with eight strong
+    `Rc` clones per re-arm. It is now one timeout per session checked against
+    a moving deadline, with a two-second safety cap in case ButtonRelease is
+    never delivered (the old `drag_active` guard could otherwise leave the
+    player paused with the bar permanently owned by the pointer). (b) The
+    hidden thumbnailer was polled on every frame publish and self-nudged the
+    full render+readback path every 25 ms while a request was in flight,
+    plus a synchronous `mpv_command` retry per poll while the hidden file
+    loaded. Polls are now capped at 50 ms, retries at 250 ms, and a new
+    request resets the cap so it is picked up by the next pass. (c) `pause`
+    and `seeking` were read with `mpv_get_property_*` on every scrub seek and
+    every render pass (core lock contended with the decoder). They are now
+    atomics mirrored from mpv's property events; a ctypes probe against
+    libmpv 2.6 confirmed `seeking` emits FLAG change events (1 then 0) for a
+    seek. `cargo test` 27/27; the player starts and renders normally on Xvfb
+    with the 180 fps clip. XTEST pointer injection was unavailable in this
+    environment, so the drag/CPU A/B of rounds 1-2 could not be re-run here.
+
+29. **Round 4 - the readback was the real bottleneck** (owner: "still
+    laggy" after three rounds of coalescing). The remaining cost was not
+    timer churn but the publish path itself: every displayed frame was read
+    back from the offscreen FBO into a fresh CPU buffer, row-flipped and
+    wrapped in a `MemoryTexture` (hundreds of MB/s on a 180 fps file), and
+    the hidden thumbnailer kept a second mpv instance decoding the same file
+    during a drag. The video frame is now published straight from its GL
+    texture with `GdkGLTextureBuilder`, using `set_update_texture(previous)`
+    so GTK invalidates cached tiles and keeps the old texture alive until
+    the replacement is composited (the supported fix for the NVIDIA
+    stale-band failure that had forced the CPU path). Retired FBOs from a
+    resize are deleted two seconds later, never mid-composite. Hover
+    thumbnails are suspended for the duration of a scrub, and seek commands
+    use `mpv_command_async` so the UI thread no longer waits on the mpv core
+    lock. `cargo test` 27/27; GL publishes were confirmed under Xvfb
+    (stable texture id, no GL errors); a rebuilt demo is running on the
+    owner's 4-in-1 subtitled file for the final black-box check.
+
 ## 14. Notable findings during verification
 
 - Ctrl+? delivers the `question` keysym **with SHIFT** on most layouts;

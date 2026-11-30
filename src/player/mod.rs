@@ -229,7 +229,9 @@ impl PlayerWindowCore {
     }
 
     fn dispatch_seek_thumbnail(self: &Rc<Self>) {
-        let dur = self.player.get_double("duration").unwrap_or(0.0);
+        // The event thread maintains this cache; reading the property here
+        // would take the mpv core lock on every hover dispatch.
+        let dur = self.cached_duration.get();
         if dur <= 0.0 {
             return;
         }
@@ -697,7 +699,7 @@ fn render_video_frame(core: &Rc<PlayerWindowCore>) {
     }
     if let Some(paintable) = picture.paintable().and_downcast::<VideoPaintable>() {
         let t0 = std::time::Instant::now();
-        if let Some(tex) = core.player.render_frame(w, h) {
+        if let Some(tex) = core.player.render_frame(w, h, &ctx) {
             paintable.set_texture(Some(&tex));
         }
         if std::env::var_os("FRAME_DEBUG").is_some() {

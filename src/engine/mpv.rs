@@ -177,6 +177,12 @@ pub struct ScreenshotRequest {
 
 struct Shared {
     stop: AtomicBool,
+    /// Mirrors of the two mpv flags the render path reads on every pass.
+    /// `mpv_get_property_string` takes the core lock (contended with the
+    /// decoder on 180 fps files); the event thread keeps these current so a
+    /// seek or a render nudge never blocks the GTK main thread.
+    paused: AtomicBool,
+    seeking: AtomicBool,
     screenshot: Mutex<Option<ScreenshotRequest>>,
     render_wakeup: Mutex<Option<async_channel::Sender<()>>>,
     /// Last parsed track-list snapshot (A/Shift+A and Z/Shift+Z cycle over
@@ -387,6 +393,16 @@ pub struct MpvPlayer {
     // before being read back and handed to GSK as a CPU-side MemoryTexture
     // (see render_frame()).
     video_off: Mutex<Option<Offscreen>>,
+    // Last texture handed to GSK. GLTextureBuilder::update_texture keeps the
+    // previous texture alive until GTK has finished with it, which makes
+    // re-rendering into the same GL texture name safe (the earlier no-update
+    // version raced GSK's tile cache on NVIDIA).
+    last_texture: Mutex<Option<gtk::gdk::Texture>>,
+    /// Offscreen targets retired by a resize. Their texture names may still
+    /// be referenced by GSK until the new texture has been composited, so
+    /// deletion is deferred by a few frames instead of happening inside
+    /// `Offscreen::ensure`.
+    retired_video_off: Mutex<Vec<(Offscreen, std::time::Instant)>>,
     // Resize debounce for the video target (see render_frame): deadline at
     // which a widget-size mismatch is allowed to rebuild the offscreen
     // target. Drag-resizes otherwise pay an FBO+PBO realloc storm plus a
@@ -406,6 +422,11 @@ pub struct MpvPlayer {
     // Rate cap for mid-decode publishes (aborted seeks surface their
     // intermediate position; see FORCED_PUBLISH_MIN).
     last_forced_publish: Mutex<std::time::Instant>,
+    // Last seek *issued* by the UI. With keyframe steps ≥20/s, a queued
+    // "seeking = false" event from an earlier seek can be processed after a
+    // newer seek was issued; this timestamp keeps the render window open
+    // until the newest seek has had time to land.
+    last_seek_issue: Mutex<std::time::Instant>,
     // FRAME_DEBUG: the current render window already logged its first
     // forced pass (one line per window, not per pass).
     render_window_logged: std::sync::atomic::AtomicBool,
@@ -420,6 +441,11 @@ pub struct MpvPlayer {
     // up to 180/s of publishes of a frame that mostly never changed,
     // exactly while the pointer rests on the bar (owner's round-2 lag).
     last_thumb_nudge: Mutex<std::time::Instant>,
+    // Rate cap for polling the hidden instance. Every poll reads mpv flags
+    // and may render + synchronously read back a thumbnail; doing that on
+    // every frame publish (up to 180/s) contends with the main decoder and
+    // the UI thread for the whole time the pointer rests on the bar.
+    last_thumb_poll: Mutex<std::time::Instant>,
     // Raw Arc<Shared> handed to libmpv as the callback ctx; reconstructed and
     // dropped in free_render_context().
     callback_raw: Mutex<Option<*mut Shared>>,
@@ -505,6 +531,10 @@ struct ThumbEngine {
     /// Request being worked across render passes (seek issued → frame
     /// rendered → pixels read). Cleared once the pixels are sent.
     pending: Option<ThumbPending>,
+    /// Last attempt to re-issue a seek that mpv rejected while the hidden
+    /// file was still loading. Re-issuing on every poll was a synchronous
+    /// mpv command storm on the UI thread.
+    last_retry: std::time::Instant,
 }
 
 struct ThumbPending {
@@ -593,6 +623,7 @@ impl ThumbEngine {
             offscreen: None,
             path: String::new(),
             pending: None,
+            last_retry: std::time::Instant::now(),
         })
     }
 
@@ -619,6 +650,7 @@ impl ThumbEngine {
             ffi::mpv_set_property_string(self.handle, cpause.as_ptr(), cyes.as_ptr());
         }
         let seeking = self.seek_pending(pos) < 0;
+        self.last_retry = std::time::Instant::now();
         self.pending = Some(ThumbPending {
             path: path.to_string(),
             pos,
@@ -698,11 +730,15 @@ impl ThumbEngine {
                 (p.seeking, p.pos, p.tries, p.started)
             };
             let give_up = if seeking {
-                // Still loading? Retry until the seek is accepted.
-                if self.seek_pending(pos) >= 0 {
-                    self.pending.as_mut().unwrap().seeking = false;
-                    if std::env::var_os("FRAME_DEBUG").is_some() {
-                        eprintln!("frame: thumb seek accepted after {tries} tries");
+                // Still loading? Retry, but not on every poll: each attempt
+                // is a synchronous mpv command on the UI thread.
+                if self.last_retry.elapsed() >= std::time::Duration::from_millis(250) {
+                    self.last_retry = std::time::Instant::now();
+                    if self.seek_pending(pos) >= 0 {
+                        self.pending.as_mut().unwrap().seeking = false;
+                        if std::env::var_os("FRAME_DEBUG").is_some() {
+                            eprintln!("frame: thumb seek accepted after {tries} tries");
+                        }
                     }
                 }
                 tries + 1 > 600 || started.elapsed() > std::time::Duration::from_secs(15)
@@ -899,6 +935,9 @@ impl MpvPlayer {
                 ctx,
                 shared: Arc::new(Shared {
                     stop: AtomicBool::new(false),
+                    // The engine starts paused (see the `pause` option above).
+                    paused: AtomicBool::new(true),
+                    seeking: AtomicBool::new(false),
                     screenshot: Mutex::new(None),
                     render_wakeup: Mutex::new(None),
                     tracks: Mutex::new(Vec::new()),
@@ -906,15 +945,19 @@ impl MpvPlayer {
                 events: events.clone(),
                 render_ctx: Mutex::new(None),
                 video_off: Mutex::new(None),
+                last_texture: Mutex::new(None),
+                retired_video_off: Mutex::new(Vec::new()),
                 resize_settle: Mutex::new(None),
                 scrub_until: Mutex::new(None),
                 seek_grace: std::cell::Cell::new(false),
                 last_window_nudge: Mutex::new(std::time::Instant::now()),
                 last_forced_publish: Mutex::new(std::time::Instant::now()),
+                last_seek_issue: Mutex::new(std::time::Instant::now()),
                 render_window_logged: std::sync::atomic::AtomicBool::new(false),
                 thumb: Mutex::new(None),
                 thumb_request: Mutex::new(None),
                 last_thumb_nudge: Mutex::new(std::time::Instant::now()),
+                last_thumb_poll: Mutex::new(std::time::Instant::now()),
                 callback_raw: Mutex::new(None),
                 event_thread: Mutex::new(None),
             });
@@ -924,6 +967,7 @@ impl MpvPlayer {
                 ("time-pos", ffi::MPV_FORMAT_DOUBLE),
                 ("duration", ffi::MPV_FORMAT_DOUBLE),
                 ("pause", ffi::MPV_FORMAT_FLAG),
+                ("seeking", ffi::MPV_FORMAT_FLAG),
                 ("volume", ffi::MPV_FORMAT_DOUBLE),
                 ("mute", ffi::MPV_FORMAT_FLAG),
                 ("speed", ffi::MPV_FORMAT_DOUBLE),
@@ -1033,8 +1077,12 @@ impl MpvPlayer {
                     drop(Arc::from_raw(raw));
                 }
             }
+            *self.last_texture.lock().unwrap() = None;
             if let Some(glf) = gl() {
                 if let Some(off) = self.video_off.lock().unwrap().take() {
+                    off.destroy(glf);
+                }
+                for (off, _) in self.retired_video_off.lock().unwrap().drain(..) {
                     off.destroy(glf);
                 }
                 if let Some(t) = self.thumb.lock().unwrap().take() {
@@ -1046,25 +1094,20 @@ impl MpvPlayer {
 
     /// Render one frame and hand it to GSK as a `GdkTexture`.
     ///
-    /// mpv always renders into a private offscreen RGBA8 FBO sized exactly to
-    /// the video widget's pixel size. The frame is then **read back to the
-    /// CPU** and published as a `gdk::MemoryTexture`; the caller puts it on a
-    /// Paintable and GSK composites it like any other image. Frame does **not**
-    /// draw into GTK's render target at all, and no GL texture id is ever
-    /// placed in GSK's hands: two earlier revisions published the offscreen
-    /// texture itself (first blitting into GTK's framebuffer, then wrapping it
-    /// in a `GdkGLTexture`), and both corrupted on the owner's NVIDIA desktop
-    /// — GSK caches texture ids beyond the `GdkGLTexture` lifetime (tile
-    /// caching / damage tracking), so re-rendering into a reused name races
-    /// its sampling (displaced stale bands), and recycling deleted names via
-    /// `glGenTextures` samples outright garbage. A CPU-side texture has no
-    /// lifetime games: correctness by construction on every GL stack. The
-    /// readback runs as a double-buffered PBO ping-pong (`read_pixels_pbo`):
-    /// no CPU stall per publish, one constant frame of latency. Publishes
-    /// themselves are paced to the display by the UI's frame-clock tick (the
-    /// engine's wakeup only marks the picture dirty) — mpv's update callback
-    /// fires per decoded frame, and an 180 fps file on a 180 Hz panel would
-    /// otherwise drive a publish per decoded frame.
+    /// mpv renders into a private offscreen RGBA8 FBO sized exactly to the
+    /// video widget's pixel size. The frame is published straight from that
+    /// GL texture via `GdkGLTextureBuilder`; no GPU-to-CPU readback happens
+    /// on the playback path. The old `MemoryTexture` path cost a full-frame
+    /// readback, row flip and buffer allocation per publish (hundreds of
+    /// MB/s on a 180 fps file) and was the root of the scrub lag that all
+    /// the timer coalescing could not cure.
+    ///
+    /// Reusing one texture name used to race GSK's tile cache on NVIDIA.
+    /// `set_update_texture(previous)` is the supported fix: GTK keeps the
+    /// previous texture alive until the replacement has been composited and
+    /// invalidates its cached tiles, so re-rendering into the same FBO is
+    /// safe. Publishes are still paced to the display by the UI's frame-clock
+    /// tick (mpv's update callback fires per decoded frame).
     ///
     /// Returns `None` when there was nothing to publish. Called on the main
     /// thread with the engine GL context current.
@@ -1076,6 +1119,12 @@ impl MpvPlayer {
     /// completion is noticed within this bound without a per-tick churn.
     const WINDOW_NUDGE_MIN: std::time::Duration = std::time::Duration::from_millis(25);
 
+    /// Minimum spacing between thumbnail polls. The hidden instance needs a
+    /// few passes to load, seek and land, but a hover preview has no use for
+    /// 180 snapshots/s; ~20/s keeps the chip responsive while leaving the
+    /// main decoder and the UI thread alone during a scrub.
+    const THUMB_POLL_MIN: std::time::Duration = std::time::Duration::from_millis(50);
+
     /// Minimum spacing between mid-decode publishes while a seek is in
     /// flight: aborted-and-reissued seeks leave the decoder partway, and
     /// rendering mid-seek shows that intermediate position (how mpv's own
@@ -1085,7 +1134,7 @@ impl MpvPlayer {
     /// cap only spaces the bursts; 50 ms keeps the drag scan smooth.
     const FORCED_PUBLISH_MIN: std::time::Duration = std::time::Duration::from_millis(50);
 
-    pub fn render_frame(&self, width: i32, height: i32) -> Option<gtk::gdk::Texture> {
+    pub fn render_frame(&self, width: i32, height: i32, gl_context: &gtk::gdk::GLContext) -> Option<gtk::gdk::Texture> {
         let rctx = *self.render_ctx.lock().unwrap();
         let Some(rctx) = rctx else { return None };
         let Some(glf) = gl() else { return None };
@@ -1111,6 +1160,7 @@ impl MpvPlayer {
             // existing target size (GSK scales the published texture) and
             // rebuild once it has settled briefly.
             let mut off = self.video_off.lock().unwrap().as_ref().copied();
+            let resize_from = off;
             let (tw, th) = match off {
                 Some(o) if o.w != w || o.h != h => {
                     let now = std::time::Instant::now();
@@ -1132,6 +1182,18 @@ impl MpvPlayer {
                     (w, h)
                 }
             };
+            // A rebuilt target gets a brand-new texture name; the outgoing
+            // one may still be in GSK's tile cache until this frame has been
+            // composited, so retire it instead of deleting it here.
+            if let Some(old) = resize_from {
+                if (old.w, old.h) != (tw, th) {
+                    off = None;
+                    self.retired_video_off
+                        .lock()
+                        .unwrap()
+                        .push((old, std::time::Instant::now()));
+                }
+            }
             let mut have_target = false;
             // A paused pipeline raises no FRAME flag — during an open render
             // window (scrub seeks, keyboard seeks/track/subtitle/color
@@ -1208,55 +1270,85 @@ impl MpvPlayer {
             // Thumbnail request handling (separate hidden mpv context). It
             // shares this GL context — save and restore everything it touches
             // so nothing leaks into the next pass.
-            self.process_thumbnail(glf);
+            // Poll the hidden instance at a fraction of the publish rate.
+            // A new request resets the cap so the first pass can pick it up
+            // immediately; while one is in flight, progress is checked every
+            // THUMB_POLL_MIN instead of on every frame-clock tick.
+            {
+                let mut last = self.last_thumb_poll.lock().unwrap();
+                if last.elapsed() >= Self::THUMB_POLL_MIN {
+                    *last = std::time::Instant::now();
+                    self.process_thumbnail(glf);
+                }
+            }
             (glf.viewport)(vp[0], vp[1], vp[2], vp[3]);
             (glf.bind_framebuffer)(GL_FRAMEBUFFER, bound as u32);
 
-            // Publish: read the frame back and wrap it as a CPU texture.
+            // Publish the rendered GL texture directly - no readback. The
+            // update-texture chain tells GTK the new frame replaces the old
+            // one, so it may safely keep sampling the same texture name.
             if have_target {
-                let mut o = off.unwrap();
-                let rgba = self.read_pixels_pbo(tw, th, o.fbo, &mut o);
-                off = Some(o);
-                if let Some(rgba) = rgba {
-                    published = Some(
-                        gtk::gdk::MemoryTexture::new(
-                            tw,
-                            th,
-                            gtk::gdk::MemoryFormat::R8g8b8a8Premultiplied,
-                            &gtk::glib::Bytes::from_owned(rgba),
-                            (tw * 4) as usize,
-                        )
-                        .upcast(),
+                let o = off.unwrap();
+                let previous = self.last_texture.lock().unwrap().clone();
+                let builder = gtk::gdk::GLTextureBuilder::new()
+                    .set_context(Some(gl_context))
+                    .set_id(o.tex)
+                    .set_width(tw)
+                    .set_height(th)
+                    .set_format(gtk::gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                let builder = match previous.as_ref() {
+                    Some(prev) => builder.set_update_texture(Some(prev)),
+                    None => builder,
+                };
+                let tex = builder.build();
+                if std::env::var_os("FRAME_DEBUG").is_some() {
+                    static GL_PUB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if GL_PUB.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                        eprintln!("frame: GL publish texture {} {}x{}", o.tex, tw, th);
+                    }
+                }
+                *self.last_texture.lock().unwrap() = Some(tex.clone());
+                published = Some(tex);
+                if forced && std::env::var_os("FRAME_DEBUG").is_some() {
+                    eprintln!(
+                        "frame: scrub publish pos={:?} seeking={}",
+                        self.get_double("time-pos"),
+                        self.is_seeking()
                     );
-                    if forced && std::env::var_os("FRAME_DEBUG").is_some() {
-                        // One line per scrub-window publish: the log itself
-                        // then measures the drag's visible update cadence.
-                        eprintln!(
-                            "frame: scrub publish pos={:?} seeking={}",
-                            self.get_double("time-pos"),
-                            self.is_seeking()
-                        );
+                }
+                off = Some(o);
+            }
+            // Persist the offscreen target for the next pass.
+            *self.video_off.lock().unwrap() = off;
+            // Retired targets are safe to delete a couple of frames later,
+            // once GSK has presented the replacement texture.
+            {
+                let now = std::time::Instant::now();
+                let mut retired = self.retired_video_off.lock().unwrap();
+                let mut i = 0;
+                while i < retired.len() {
+                    if now.duration_since(retired[i].1) > std::time::Duration::from_secs(2) {
+                        retired.remove(i).0.destroy(glf);
+                    } else {
+                        i += 1;
                     }
                 }
             }
-            // Persist the PBO ping-pong state (index/seed) for the next pass.
-            *self.video_off.lock().unwrap() = off;
         }
         // Keep passes coming while the hidden thumbnailer works — when
         // the video is paused nothing else schedules draws, and the
-        // thumbnailer needs several (load, seek, render). Rate-capped like
-        // the scrub window: uncapped, the loop renders and reads back the
-        // full frame at frame-clock rate (~180/s on the owner's panel) just
-        // to poll a paused instance — a publish storm that begins the moment
-        // the pointer touches the bar. ~40 polls/s keeps each request's
-        // multi-pass pipeline a few tens of ms long at most.
+        // thumbnailer needs several (load, seek, render). A request only
+        // gets polled every THUMB_POLL_MIN, so there is no point nudging a
+        // full render+readback pass at the scrub window's 25 ms cadence just
+        // to poll it again: that was up to 80 passes/s on a 180 Hz panel
+        // while the pointer rested on the bar.
         if self.thumb_busy()
             && self
                 .last_thumb_nudge
                 .lock()
                 .unwrap()
                 .elapsed()
-                >= Self::WINDOW_NUDGE_MIN
+                >= Self::THUMB_POLL_MIN
         {
             *self.last_thumb_nudge.lock().unwrap() = std::time::Instant::now();
             self.nudge_render();
@@ -1307,7 +1399,9 @@ impl MpvPlayer {
     /// changes — a paused pipeline raises no render-update flags on its own.
     /// While playing, passes happen naturally and the request is a no-op.
     pub fn request_render_passes(&self) {
-        if self.get_flag("pause").unwrap_or(false) {
+        // Cached from the property event thread: this is called on every
+        // scrub seek (≥20/s) and used to take the mpv core lock each time.
+        if self.shared.paused.load(Ordering::Acquire) {
             if std::env::var_os("FRAME_DEBUG").is_some() {
                 eprintln!("frame: render passes requested (paused)");
             }
@@ -1324,9 +1418,24 @@ impl MpvPlayer {
         }
     }
 
-    /// True while mpv is working on a seek (the property reads "yes"/"no").
+    /// Record a seek submission. Also guards the event-mirror race during
+    /// fast keyframe scrubs (see `last_seek_issue`).
+    fn mark_seek_issued(&self) {
+        self.shared.seeking.store(true, Ordering::Release);
+        *self.last_seek_issue.lock().unwrap() = std::time::Instant::now();
+    }
+
+    /// True while mpv is working on a seek. The flag is mirrored from the
+    /// engine's property events so the render loop never takes the mpv core
+    /// lock (or allocates a C string) just to decide whether to nudge again.
+    /// The recent-issue window covers an out-of-order `seeking = false`
+    /// event from an aborted seek arriving after a newer one was submitted.
     pub fn is_seeking(&self) -> bool {
-        matches!(self.get_string("seeking").as_deref(), Some("yes") | Some("true"))
+        if self.shared.seeking.load(Ordering::Acquire) {
+            return true;
+        }
+        self.last_seek_issue.lock().unwrap().elapsed()
+            < std::time::Duration::from_millis(300)
     }
 
     /// Queue a seek-bar thumbnail: the hidden thumbnailer loads `path` (if
@@ -1335,6 +1444,12 @@ impl MpvPlayer {
     /// thread; the GL work happens in the next render pass.
     pub fn request_thumbnail(&self, path: String, pos: f64, w: i32, h: i32) {
         *self.thumb_request.lock().unwrap() = Some((path, pos, w.max(1), h.max(1)));
+        // Let the very next render pass pick it up; the cap only spaces
+        // polls of an already-running request.
+        *self.last_thumb_poll.lock().unwrap() =
+            std::time::Instant::now() - Self::THUMB_POLL_MIN;
+        *self.last_thumb_nudge.lock().unwrap() =
+            std::time::Instant::now() - Self::THUMB_POLL_MIN;
     }
 
     /// Drive the thumbnailer from the current render pass (GL context
@@ -1524,6 +1639,17 @@ impl MpvPlayer {
     // -- low-level property/command helpers ---------------------------------
 
     fn command(&self, args: &[&str]) -> Result<(), String> {
+        self.run_command(args, false)
+    }
+
+    /// Queue a command without waiting for the mpv core to execute it. Seeks
+    /// during a drag are fire-and-forget: a synchronous mpv_command takes the
+    /// core lock, which is heavily contended while a 180 fps file decodes.
+    fn command_async(&self, args: &[&str]) -> Result<(), String> {
+        self.run_command(args, true)
+    }
+
+    fn run_command(&self, args: &[&str], async_: bool) -> Result<(), String> {
         let cargs: Vec<CString> = args
             .iter()
             .map(|s| CString::new(*s).map_err(|_| "NUL in argument".to_string()))
@@ -1531,7 +1657,13 @@ impl MpvPlayer {
         let mut ptrs: Vec<*const c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         unsafe {
-            let rc = ffi::mpv_command(self.ctx, ptrs.as_ptr());
+            let rc = if async_ {
+                // reply_userdata 0 makes the command reply an event the UI
+                // loop ignores; errors still surface through mpv's log.
+                ffi::mpv_command_async(self.ctx, 0, ptrs.as_ptr())
+            } else {
+                ffi::mpv_command(self.ctx, ptrs.as_ptr())
+            };
             if rc < 0 {
                 Err(err_string(rc))
             } else {
@@ -1657,6 +1789,7 @@ impl MpvPlayer {
         let _ = self.set_string("ab-loop-a", "no");
         let _ = self.set_string("ab-loop-b", "no");
         let _ = self.set_flag("pause", false);
+        self.shared.paused.store(false, Ordering::Release);
         if let Err(e) = self.command(&["loadfile", source.resource(), "replace"]) {
             self.send(EngineEvent::EndOfFile {
                 reason: EndReason::Error,
@@ -1671,15 +1804,19 @@ impl MpvPlayer {
 
     pub fn set_pause(&self, pause: bool) {
         let _ = self.set_flag("pause", pause);
+        // Keep the mirror in step immediately: a seek right after this call
+        // must open the paused render window without a core-lock property
+        // read (and without waiting for the event thread).
+        self.shared.paused.store(pause, Ordering::Release);
     }
 
     pub fn toggle_play(&self) {
-        let cur = self.get_flag("pause").unwrap_or(true);
-        let _ = self.set_flag("pause", !cur);
+        let cur = self.shared.paused.load(Ordering::Acquire);
+        self.set_pause(!cur);
     }
 
     pub fn is_paused(&self) -> bool {
-        self.get_flag("pause").unwrap_or(true)
+        self.shared.paused.load(Ordering::Acquire)
     }
 
     pub fn position(&self) -> Option<f64> {
@@ -1690,7 +1827,10 @@ impl MpvPlayer {
         if std::env::var_os("FRAME_DEBUG").is_some() {
             eprintln!("frame: seek exact t={t:.2}");
         }
-        let _ = self.command(&["seek", &format!("{t:.3}"), "absolute"]);
+        let _ = self.command_async(&["seek", &format!("{t:.3}"), "absolute"]);
+        // Publish the in-flight state now instead of waiting for the property
+        // event: a render pass may run before the event thread sees it.
+        self.mark_seek_issued();
         // Paused seeks publish no frame on their own — keep passes coming
         // until this one has landed.
         self.request_render_passes();
@@ -1705,7 +1845,8 @@ impl MpvPlayer {
         if std::env::var_os("FRAME_DEBUG").is_some() {
             eprintln!("frame: seek kf t={t:.2}");
         }
-        let _ = self.command(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
+        let _ = self.command_async(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
+        self.mark_seek_issued();
         // Paused seeks publish no frame on their own — keep passes coming
         // until this one has landed.
         self.request_render_passes();
@@ -1718,7 +1859,8 @@ impl MpvPlayer {
                 self.get_double("time-pos")
             );
         }
-        let _ = self.command(&["seek", &format!("{delta:.3}"), "relative"]);
+        let _ = self.command_async(&["seek", &format!("{delta:.3}"), "relative"]);
+        self.mark_seek_issued();
         self.request_render_passes();
     }
 
@@ -2079,7 +2221,16 @@ unsafe fn convert_property(
     format: c_int,
     data: *mut c_void,
 ) -> Option<EngineEvent> {
+    // "seeking" and "pause" are read by the render path; keep the lock-free
+    // mirrors current here rather than re-reading mpv properties per pass.
+    if name == "seeking" && format == ffi::MPV_FORMAT_FLAG {
+        shared.seeking.store(*(data as *mut c_int) != 0, Ordering::Release);
+        return None;
+    }
     if format == ffi::MPV_FORMAT_NONE {
+        if name == "seeking" {
+            shared.seeking.store(false, Ordering::Release);
+        }
         return match name {
             "time-pos" => Some(EngineEvent::PositionChanged(None)),
             "duration" => Some(EngineEvent::DurationChanged(None)),
@@ -2095,7 +2246,11 @@ unsafe fn convert_property(
     match name {
         "time-pos" => Some(EngineEvent::PositionChanged(Some(*(data as *mut f64)))),
         "duration" => Some(EngineEvent::DurationChanged(Some(*(data as *mut f64)))),
-        "pause" => Some(EngineEvent::PauseChanged(*(data as *mut c_int) != 0)),
+        "pause" => {
+            let paused = *(data as *mut c_int) != 0;
+            shared.paused.store(paused, Ordering::Release);
+            Some(EngineEvent::PauseChanged(paused))
+        }
         "volume" => Some(EngineEvent::VolumeChanged(*(data as *mut f64))),
         "mute" => Some(EngineEvent::MuteChanged(*(data as *mut c_int) != 0)),
         "speed" => Some(EngineEvent::SpeedChanged(*(data as *mut f64))),

@@ -1,11 +1,13 @@
 //! A `gdk::Paintable` that displays the video frame.
 //!
 //! The engine renders mpv into a private offscreen GL texture and hands it
-//! over as a `GdkGLTexture`; GSK composites it like any other texture node.
-//! This keeps Frame entirely out of GTK's own render target — GSK handles
-//! placement, scaling, damage and texture recycling, so the video can never
-//! fight the renderer over framebuffer layout (the displaced-band artifacts
-//! reported on NVIDIA came from exactly that fight).
+//! over as a `GdkGLTexture` built with an update-texture chain, so GSK knows
+//! each frame replaces the previous one and can safely composite it like any
+//! other texture node. Frame stays out of GTK's own render target; GSK
+//! handles placement, scaling and damage. Earlier revisions published a
+//! CPU-side `MemoryTexture` (a full-frame GPU-to-CPU readback per frame, the
+//! root of the seek-bar lag) or reused texture names without the update
+//! chain (displaced-band artifacts on NVIDIA).
 
 use std::cell::RefCell;
 

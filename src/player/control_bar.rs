@@ -203,9 +203,12 @@ impl ControlBar {
         let scrub_dirty = Rc::new(Cell::new(false));
         let last_scrub_issue = Rc::new(Cell::new(std::time::Instant::now()));
         let last_scrub_target = Rc::new(Cell::new(-1.0_f64));
-        // Settle timer: re-armed (debounced) on every change; fires ~250 ms
-        // after the last change of a session and lands exactly.
+        // Settle timer: ONE source per seek session, polled against a moving
+        // deadline. Re-creating a GSource on every change_value (mouse polling
+        // rate, up to ~1000 Hz) was pure main-thread churn; the deadline gives
+        // the same 250 ms debounce without touching the GLib source list.
         let settle_timer = Rc::new(RefCell::new(None::<glib::SourceId>));
+        let settle_deadline = Rc::new(Cell::new(None::<std::time::Instant>));
 
         // User-driven seeking, entirely timer-driven — no click gesture. The
         // Scale's own drag gesture claims the pointer sequence, so a
@@ -256,7 +259,7 @@ impl ControlBar {
             seek.add_controller(legacy);
         }
         seek.connect_change_value(
-            glib::clone!(#[strong] core, #[strong] seek_guard, #[strong] seek_pending, #[strong] scrub_timer, #[strong] scrub_dirty, #[strong] last_scrub_issue, #[strong] last_scrub_target, #[strong] settle_timer, #[strong] scrub_paused, #[strong] was_paused, #[strong] drag_active, move |scale, _scroll, value| {
+            glib::clone!(#[strong] core, #[strong] seek_guard, #[strong] seek_pending, #[strong] scrub_timer, #[strong] scrub_dirty, #[strong] last_scrub_issue, #[strong] last_scrub_target, #[strong] settle_timer, #[strong] settle_deadline, #[strong] scrub_paused, #[strong] was_paused, #[strong] drag_active, move |scale, _scroll, value| {
                 let _ = scale;
                 if seek_guard.get() {
                     return glib::Propagation::Proceed;
@@ -267,49 +270,62 @@ impl ControlBar {
                 let scrub = settle_timer.borrow().is_some();
                 *seek_pending.borrow_mut() = Some(value);
                 scrub_dirty.set(true);
-                // The settle timer debounces: when it fires ~250 ms after
-                // the last change, one exact seek lands on the final value —
-                // for drags, wheel bursts and keyboard steps alike — and
-                // playback resumes from there.
-                if let Some(old) = settle_timer.borrow_mut().take() {
-                    old.remove();
+                // Debounce by moving a deadline instead of removing and
+                // re-creating the timeout on every delivered change event.
+                settle_deadline.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(250)));
+                if settle_timer.borrow().is_none() {
+                    let s_pending = seek_pending.clone();
+                    let s_settle = settle_timer.clone();
+                    let s_deadline = settle_deadline.clone();
+                    let s_settle_dirty = scrub_dirty.clone();
+                    let core_settle = core.clone();
+                    let s_scrub_paused = scrub_paused.clone();
+                    let s_was_paused = was_paused.clone();
+                    let s_drag = drag_active.clone();
+                    settle_timer.borrow_mut().replace(glib::timeout_add_local(
+                        std::time::Duration::from_millis(25),
+                        move || {
+                            let now = std::time::Instant::now();
+                            let due = s_deadline.get().map_or(true, |t| now >= t);
+                            // A human drag has micro-pauses longer than the
+                            // debounce; ending the session (and paying an
+                            // exact seek's decode) while the button is still
+                            // down read as a stall mid-scrub. Land on release
+                            // instead. A missed ButtonRelease (drag out of the
+                            // window, gesture cancellation) must not leave the
+                            // player frozen forever, so cap the hold at 2 s.
+                            if s_drag.get() {
+                                if !due
+                                    || now.duration_since(s_deadline.get().unwrap_or(now))
+                                        < std::time::Duration::from_secs(2)
+                                {
+                                    return glib::ControlFlow::Continue;
+                                }
+                                s_drag.set(false);
+                            }
+                            if !due {
+                                return glib::ControlFlow::Continue;
+                            }
+                            // The drag's keyframe steps never land precisely —
+                            // this exact seek is the landing. None here means the
+                            // session was a single press (already seeked exactly
+                            // at press time) and there is nothing to land.
+                            if let Some(v) = s_pending.borrow_mut().take() {
+                                core_settle.player.seek_absolute(v / 1000.0);
+                                // The landing frame must show even when the
+                                // scrub's pause stays (scrubbed from paused).
+                                core_settle.player.request_render_passes();
+                            }
+                            s_settle_dirty.set(false);
+                            if s_scrub_paused.replace(false) && !s_was_paused.get() {
+                                core_settle.player.set_pause(false);
+                            }
+                            s_deadline.set(None);
+                            *s_settle.borrow_mut() = None;
+                            glib::ControlFlow::Break
+                        },
+                    ));
                 }
-                let s_pending = seek_pending.clone();
-                let s_settle = settle_timer.clone();
-                let s_settle_dirty = scrub_dirty.clone();
-                let core_settle = core.clone();
-                let s_scrub_paused = scrub_paused.clone();
-                let s_was_paused = was_paused.clone();
-                let s_drag = drag_active.clone();
-                settle_timer.borrow_mut().replace(glib::timeout_add_local(
-                    std::time::Duration::from_millis(250),
-                    move || {
-                        // A human drag has micro-pauses longer than the
-                        // debounce; ending the session (and paying an exact
-                        // seek's decode) while the button is still down read
-                        // as a stall mid-scrub. While the pointer is held,
-                        // the landing waits for the release.
-                        if s_drag.get() {
-                            return glib::ControlFlow::Continue;
-                        }
-                        // The drag's keyframe steps never land precisely —
-                        // this exact seek is the landing. None here means the
-                        // session was a single press (already seeked exactly
-                        // at press time) and there is nothing to land.
-                        if let Some(v) = s_pending.borrow_mut().take() {
-                            core_settle.player.seek_absolute(v / 1000.0);
-                            // The landing frame must show even when the
-                            // scrub's pause stays (scrubbed from paused).
-                            core_settle.player.request_render_passes();
-                        }
-                        s_settle_dirty.set(false);
-                        if s_scrub_paused.replace(false) && !s_was_paused.get() {
-                            core_settle.player.set_pause(false);
-                        }
-                        *s_settle.borrow_mut() = None;
-                        glib::ControlFlow::Break
-                    },
-                ));
                 if scrub {
                     // Freeze playback for the scrub: a playing 180 fps
                     // decode flood fights the seeks for the main loop
@@ -421,7 +437,6 @@ impl ControlBar {
             let scale = seek.clone();
             let bubble = hover_bubble.clone();
             let scrubbing = scrub_paused.clone();
-            let scrub_thumb_at = Rc::new(Cell::new(std::time::Instant::now()));
             let hover_tick: Rc<RefCell<Option<gtk::TickCallbackId>>> =
                 Rc::new(RefCell::new(None));
             let arm_hover = {
@@ -429,7 +444,6 @@ impl ControlBar {
                 let scale = scale.clone();
                 let bubble = bubble.clone();
                 let scrubbing = scrubbing.clone();
-                let scrub_thumb_at = scrub_thumb_at.clone();
                 let hover_tick = hover_tick.clone();
                 move || {
                     if hover_tick.borrow().is_some() {
@@ -439,7 +453,6 @@ impl ControlBar {
                     let scale_tick = scale.clone();
                     let bubble_tick = bubble.clone();
                     let scrubbing_tick = scrubbing.clone();
-                    let scrub_thumb_tick = scrub_thumb_at.clone();
                     let slot = hover_tick.clone();
                     *hover_tick.borrow_mut() = Some(scale.add_tick_callback(move |_, _| {
                         *slot.borrow_mut() = None;
@@ -486,19 +499,16 @@ impl ControlBar {
                         // content updates (its frames land on decode time, the
                         // position must not wait for them).
                         core_tick.reposition_thumb_preview();
-                        // While a scrub session is active the hover preview's
-                        // seeks on the hidden second instance still compete
-                        // with the scrub seeks for decode — throttle them to
-                        // one every 150 ms instead of suppressing them
-                        // entirely (owner: more frequent thumbnails; the
-                        // thumbnailer seeks keyframe-only, so its steps land
-                        // fast even on heavy files).
+                        // A hover thumbnail needs a second libmpv instance
+                        // to load, seek and decode the SAME heavy file. During
+                        // a scrub that decoder competes with the main one for
+                        // CPU and with the seek commands for the core lock;
+                        // throttling it still left the drag visibly laggy.
+                        // Keep the preview for plain hover (paused or idle)
+                        // and suspend it for the duration of the drag. The
+                        // bar itself glides with the pointer, so the preview
+                        // is not needed to show where the seek is heading.
                         if !scrubbing_tick.get() {
-                            core_tick.queue_seek_thumbnail(t);
-                        } else if scrub_thumb_tick.get().elapsed()
-                            >= std::time::Duration::from_millis(150)
-                        {
-                            scrub_thumb_tick.set(std::time::Instant::now());
                             core_tick.queue_seek_thumbnail(t);
                         }
                         glib::ControlFlow::Break

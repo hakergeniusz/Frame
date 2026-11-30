@@ -161,6 +161,26 @@ in GSK's hands. Deciding constraints, each forced by observed corruption:
     the thumbnail and the progress bar between the gaps even if secretly
     it is waiting").
 
+    Round 3 kept the same scrub semantics but removed the remaining main-
+    thread churn around them. The 250 ms settle is now a **deadline with one
+    timer per session** instead of a fresh GSource per change event; the
+    hidden thumbnailer is **polled every 50 ms** (not on every frame publish)
+    and a rejected thumbnail seek is retried at most every 250 ms; `pause`
+    and `seeking` are **mirrored in atomics from mpv's property events** so
+    the render loop and the seek path never take the core lock just to read
+    a flag. A missed ButtonRelease can no longer freeze the scrub forever:
+    the settle guard caps the held state at two seconds.
+
+    Round 4 removed the publish-path readback that all the coalescing could
+    not compensate for: mpv renders into an offscreen FBO and the frame is
+    published as a `GdkGLTexture` with an **update-texture chain**, which is
+    the supported way to reuse a texture name safely (GTK keeps the old
+    texture alive and invalidates cached tiles until the new frame is
+    composited). Resized-away targets are retired for two frames before
+    deletion. Seek commands are queued with `mpv_command_async`, and hover
+    thumbnails are suspended during a drag so the hidden decoder cannot
+    compete with the main one.
+
 ## 4. UI decisions
 
 | Decision | Source / reason |
