@@ -121,10 +121,15 @@ jobs:
           APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
           sudo apt-get update "${APT_OPTS[@]}" \
             || echo "::warning::initial apt update failed; will retry below"
+          # elfutils is only a Recommends of flatpak-builder, but it is not
+          # optional in practice: build-export shells out to eu-strip and
+          # dies with "Failed to execute child process eu-strip" without it.
+          # Keep it explicit so trimming recommends can never break the
+          # build silently again.
           installed=0
           for attempt in 1 2 3; do
-            if sudo apt-get install -y --no-install-recommends "${APT_OPTS[@]}" \
-                 flatpak flatpak-builder; then
+            if sudo apt-get install -y "${APT_OPTS[@]}" \
+                 flatpak flatpak-builder elfutils; then
               installed=1
               break
             fi
@@ -133,8 +138,8 @@ jobs:
             sleep $((attempt * 10))
           done
           if [ "$installed" -ne 1 ]; then
-            sudo apt-get install -y --fix-missing --no-install-recommends \
-              flatpak flatpak-builder
+            sudo apt-get install -y --fix-missing \
+              flatpak flatpak-builder elfutils
           fi
           flatpak --version
           flatpak-builder --version
